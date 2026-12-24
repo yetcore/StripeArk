@@ -47,6 +47,8 @@ export type ApiErrorCode =
   | 'AMAP_UPSTREAM_ERROR'
   | 'LLM_UPSTREAM_ERROR'
   | 'LLM_TIMEOUT'
+  | 'LLM_FALLBACK_NOT_CONFIGURED'
+  | 'LLM_FALLBACK_FAILED'
   | 'RATE_LIMITED'
   | 'INTERNAL_ERROR';
 
@@ -247,7 +249,7 @@ export interface SelectedTrainTicket {
 }
 
 /** 顶层完整旅行计划对象 */
-export interface TripPlan {
+export interface TripPlan extends ModelSourceMeta {
   plan_id: string;
   city: string;
   start_date: string;
@@ -320,7 +322,7 @@ export interface TripChatRequest {
   selected_stop_id?: string;
 }
 
-export interface TripChatData {
+export interface TripChatData extends ModelSourceMeta {
   reply: string;
   updated: boolean;
   trip_plan: TripPlan;
@@ -445,6 +447,30 @@ export const USER_API_ENDPOINTS = {
   TRIPS: '/api/trips',
 } as const;
 
+// ==================== 扩展协议：模型来源可见性预留（前端协议层）====================
+
+/** 模型来源：local=本地模型，cloud=云端兜底；旧后端缺省字段时前端按 local 处理 */
+export type ModelSource = 'local' | 'cloud';
+
+/**
+ * SSE / done 负载中的模型来源元信息（全部可选，兼容未实现该字段的旧后端）：
+ * - 可挂在 done 事件的 data 内（与 TripPlan / TripChatData 同级字段）；
+ * - 也可通过独立 SSE 事件 `event: model_source` 发送 { model_source, fallback_reason }；
+ * - model_source 缺省时前端一律按 'local'（本地模型）展示。
+ */
+export interface ModelSourceMeta {
+  /** 本次生成实际使用的模型来源 */
+  model_source?: ModelSource;
+  /** 本地模型输出异常并切换云端时记录的原因（非 cloud 时可为空） */
+  fallback_reason?: string | null;
+}
+
+/** SSE 独立 model_source 事件负载 */
+export interface SseModelSourceEvent extends ModelSourceMeta {}
+
+/** SSE done 事件 data（与具体业务负载交叉，保留可选模型来源字段） */
+export type SseDonePayload<T> = T & ModelSourceMeta;
+
 // ==================== 扩展协议：短链分享与 SSE 流式通道 v3 ====================
 
 export interface ShareCreateRequest {
@@ -535,4 +561,50 @@ export interface TrainSearchData {
 
 export const TRAIN_API_ENDPOINTS = {
   SEARCH: '/api/map/trains',
+} as const;
+
+// ==================== 扩展协议：跨城航班精确外部查询 v5 ====================
+// 高德 Web 服务不提供航班时刻/票价接口，因此航班只做「城市→机场解析 + 外部平台精确查询链接」，
+// 后端绝不返回或编造航班号、时刻与票价。
+
+export interface FlightAirport {
+  /** 机场名称（如 "北京首都国际机场"） */
+  name: string;
+  /** 机场所在城市名（如 "北京市"） */
+  city: string;
+  location: Location;
+  /** 与对侧机场的直线距离（公里，缺少任一机场时不返回） */
+  distance_km?: number;
+}
+
+export interface FlightQueryLink {
+  provider: 'ctrip' | 'qunar' | 'google';
+  /** 平台按钮文案（如 "携程机票"） */
+  label: string;
+  /** 已编码的外部平台精确查询链接 */
+  url: string;
+}
+
+export interface FlightSearchQuery {
+  origin: string;
+  destination: string;
+  /** 可选出发日期 "YYYY-MM-DD"，缺省为今天 */
+  date?: string;
+}
+
+export interface FlightSearchData {
+  origin_city: string;
+  destination_city: string;
+  date: string;
+  origin_airport?: FlightAirport;
+  destination_airport?: FlightAirport;
+  /** 两机场直线距离（公里） */
+  distance_km?: number;
+  query_links: FlightQueryLink[];
+  /** 固定免责声明：本页不提供票价与余票，也不生成航班号 */
+  notice: string;
+}
+
+export const FLIGHT_API_ENDPOINTS = {
+  SEARCH: '/api/map/flights',
 } as const;

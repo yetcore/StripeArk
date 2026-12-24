@@ -23,6 +23,7 @@ import { useAuthStore } from '@/stores/authStore';
 import { useChatStore } from '@/stores/chatStore';
 import { ExportModal } from './ExportModal';
 import { ChecklistModal } from './ChecklistModal';
+import { ModelFallbackNotice, ModelSourceBadge } from './ModelSourceBadge';
 import { PrefsPanel } from './PrefsPanel';
 import { ShareModal } from './ShareModal';
 import { UsagePolicyModal } from './UsagePolicyModal';
@@ -36,6 +37,8 @@ export const TopStatusBar: React.FC = () => {
   const healthError = useTripStore((s) => s.healthError);
   const undoStack = useTripStore((s) => s.undoStack);
   const isGeneratingPlan = useTripStore((s) => s.isGeneratingPlan);
+  const modelSource = useTripStore((s) => s.modelSource);
+  const fallbackReason = useTripStore((s) => s.fallbackReason);
 
   const refreshHealth = useTripStore((s) => s.refreshHealth);
   const user = useAuthStore((s) => s.user);
@@ -98,7 +101,7 @@ export const TopStatusBar: React.FC = () => {
                   onClick={() => {
                     if (user) setSavedDrawerOpen(true);
                   }}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs sm:text-[11px] font-bold sm:font-semibold bg-blue-50 text-blue-700 border border-blue-200/70 truncate max-w-[165px] sm:max-w-none"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs sm:text-[11px] font-bold sm:font-semibold bg-blue-50 text-blue-700 border border-blue-200/70 truncate max-w-[120px] sm:max-w-[165px]"
                   title={user ? '点击切换历史行程' : `${tripPlan.city} · ${tripPlan.travel_days}天`}
                 >
                   <span className="truncate">
@@ -114,6 +117,11 @@ export const TopStatusBar: React.FC = () => {
               )}
             </div>
           </div>
+          {/* 模型来源标签：桌面端与移动端顶栏始终可见 */}
+          <ModelSourceBadge
+            modelSource={modelSource}
+            fallbackReason={fallbackReason}
+          />
         </div>
 
         {/* 中部 /api/health 状态与账号隔离功能入口（桌面端完整展示，移动端收纳进更多面板防拥挤） */}
@@ -304,6 +312,15 @@ export const TopStatusBar: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {/* 云端兜底提示条：桌面端与移动端均固定显示在顶栏下方 */}
+      {modelSource === 'cloud' && (
+        <ModelFallbackNotice
+          fallbackReason={fallbackReason}
+          showReason
+          className="bg-amber-50 border-b border-amber-200 px-3 sm:px-4 py-1.5 shrink-0 no-print"
+        />
+      )}
 
       {/* 移动端底部滑出「更多功能与账号」Action Sheet */}
       {mobileMenuOpen && (

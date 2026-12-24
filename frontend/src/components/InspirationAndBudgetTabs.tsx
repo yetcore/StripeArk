@@ -37,6 +37,7 @@ import {
   type ExploreCategoryKey,
 } from '@/utils/mapExplore';
 import { TrainSearchPanel } from './TrainSearchPanel';
+import { FlightSearchPanel } from './FlightSearchPanel';
 
 interface InspirationCategory {
   key: string;
@@ -47,13 +48,6 @@ interface InspirationCategory {
 }
 
 const INSPIRATION_TABS: InspirationCategory[] = [
-  {
-    key: 'must_visit',
-    label: '必玩高分榜',
-    keywords: '热门景点 风景名胜 必去地标',
-    exploreCat: 'attraction',
-    subtypeKey: 'all',
-  },
   {
     key: 'local_food',
     label: '地道美食',
@@ -365,6 +359,8 @@ export const BudgetAndBookingPanel: React.FC<{ plan: TripPlan }> = ({
 }) => {
   const setInspectingPoi = useTripStore((s) => s.setInspectingPoi);
   const budget = plan.budget;
+  // 跨城交通子页签：火车（默认，保持原有行为）/ 飞机（外部平台精确查询）
+  const [intercityTab, setIntercityTab] = useState<'train' | 'flight'>('train');
 
   const attractionItems = useMemo(
     () =>
@@ -443,8 +439,39 @@ export const BudgetAndBookingPanel: React.FC<{ plan: TripPlan }> = ({
         </div>
       </section>
 
-      {/* 跨城高铁 / 火车车次与席别票价查询 */}
-      <TrainSearchPanel plan={plan} />
+      {/* 跨城交通：火车 / 飞机 二选一子页签 */}
+      <div className="space-y-2">
+        <div className="inline-flex rounded-xl bg-slate-100 p-0.5 border border-slate-200/70">
+          <button
+            type="button"
+            onClick={() => setIntercityTab('train')}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+              intercityTab === 'train'
+                ? 'bg-white text-cyan-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            火车 / 高铁
+          </button>
+          <button
+            type="button"
+            onClick={() => setIntercityTab('flight')}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+              intercityTab === 'flight'
+                ? 'bg-white text-sky-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            飞机
+          </button>
+        </div>
+
+        {intercityTab === 'train' ? (
+          <TrainSearchPanel plan={plan} />
+        ) : (
+          <FlightSearchPanel plan={plan} />
+        )}
+      </div>
 
       {/* 景点门票与预约提醒清单 */}
       <section className="bg-white border border-slate-200/90 rounded-2xl p-3.5 shadow-sm space-y-2.5">

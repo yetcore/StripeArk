@@ -1,4 +1,8 @@
-import type { ApiErrorCode, ApiResponse } from '@/types/protocol';
+import type { ApiErrorCode, ApiResponse, ModelSourceMeta } from '@/types/protocol';
+import {
+  extractModelSourceMeta,
+  mergeModelSourceMeta,
+} from '@/utils/modelSource';
 
 export class ApiRequestError extends Error {
   readonly code: ApiErrorCode | string;
@@ -34,6 +38,8 @@ export interface SseStreamOptions {
   headers?: Record<string, string>;
   onStage?: (stage: string) => void;
   onDelta?: (delta: string) => void;
+  /** 模型来源元信息回调：支持 done 事件 data/顶层字段或独立 model_source 事件 */
+  onModelSource?: (meta: ModelSourceMeta) => void;
 }
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '');
@@ -194,7 +200,8 @@ export async function requestApi<T>(
 /**
  * 发起 POST + Server-Sent Events (SSE) 实时流式请求：
  * - 开流前若命中参数校验、重名地点消歧（AMBIGUOUS_DESTINATION）、未登录（401）或限流（429），无缝解析 JSON 错误抛出 ApiRequestError；
- * - 开流后实时消费 `stage`（阶段进度）、`delta`（逐字文本块）、`done`（最终强类型结果）与 `error`（流内异常）。
+ * - 开流后实时消费 `stage`（阶段进度）、`delta`（逐字文本块）、`model_source`（可选模型来源）、`done`（最终强类型结果）与 `error`（流内异常）。
+ * - 旧后端不发送 `model_source` / `fallback_reason` 字段时完全兼容，不阻塞原有 done 流程；缺省由界面按本地模型处理。
  */
 export async function requestSseStream<T>(
   path: string,
@@ -206,6 +213,7 @@ export async function requestSseStream<T>(
     timeoutMs = 380_000,
     onStage,
     onDelta,
+    onModelSource,
   } = options;
 
   if (externalSignal?.aborted) {
@@ -327,9 +335,21 @@ export async function requestSseStream<T>(
         if (typeof parsed.delta === 'string' && parsed.delta) {
           onDelta?.(parsed.delta);
         }
+      } else if (eventName === 'model_source' || eventName === 'model-source') {
+        const meta = mergeModelSourceMeta(
+          extractModelSourceMeta(parsed.data),
+          extractModelSourceMeta(parsed)
+        );
+        if (meta) onModelSource?.(meta);
       } else if (eventName === 'done') {
         hasDone = true;
         donePayload = parsed.data as T;
+        // 兼容 done.data 内字段与 done 顶层字段；两者都没有时不打断既有流程（界面按本地模型显示）
+        const meta = mergeModelSourceMeta(
+          extractModelSourceMeta(parsed.data),
+          extractModelSourceMeta(parsed)
+        );
+        if (meta) onModelSource?.(meta);
       } else if (eventName === 'error') {
         const msg =
           typeof parsed.message === 'string' && parsed.message

@@ -18,6 +18,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { useTripStore } from '@/stores/tripStore';
 import { RichChatContent } from './RichTravelText';
 import { UsagePolicyModal } from './UsagePolicyModal';
+import { ModelFallbackNotice, ModelSourceBadge } from './ModelSourceBadge';
 
 interface ChatAssistantPanelProps {
   /** 移动端悬浮抽屉或全高模式：填满容器高度，键盘弹起不挤压行程列表 */
@@ -44,6 +45,8 @@ export const ChatAssistantPanel: React.FC<ChatAssistantPanelProps> = ({
   const activeDayIndex = useTripStore((s) => s.activeDayIndex);
   const selectedStopId = useTripStore((s) => s.selectedStopId);
   const undoCount = useTripStore((s) => s.undoStack.length);
+  const modelSource = useTripStore((s) => s.modelSource);
+  const fallbackReason = useTripStore((s) => s.fallbackReason);
   const setSelectedStopId = useTripStore((s) => s.setSelectedStopId);
   const setMobileChatOpen = useTripStore((s) => s.setMobileChatOpen);
   const undoLastChange = useTripStore((s) => s.undoLastChange);
@@ -186,6 +189,14 @@ export const ChatAssistantPanel: React.FC<ChatAssistantPanelProps> = ({
         </div>
       </div>
 
+      {modelSource === 'cloud' && (
+        <ModelFallbackNotice
+          fallbackReason={fallbackReason}
+          showReason
+          className="justify-start text-left px-4 py-1.5 bg-amber-50 border-b border-amber-200 shrink-0"
+        />
+      )}
+
       {!user ? (
         isBodyOpen && (
           <div
@@ -291,7 +302,7 @@ export const ChatAssistantPanel: React.FC<ChatAssistantPanelProps> = ({
 
                           {m.streaming && (
                             <div
-                              className={`flex items-center gap-2 text-xs ${
+                              className={`flex flex-wrap items-center gap-2 text-xs ${
                                 m.content
                                   ? 'mt-2 pt-1.5 border-t border-blue-100/80 text-[11px] text-blue-700'
                                   : 'text-slate-600'
@@ -304,6 +315,10 @@ export const ChatAssistantPanel: React.FC<ChatAssistantPanelProps> = ({
                                     ? '✍️ AI 正在实时输出...'
                                     : '🧠 AI 正在结合高德点位推理...')}
                               </span>
+                              <ModelSourceBadge
+                                modelSource={modelSource}
+                                fallbackReason={fallbackReason}
+                              />
                             </div>
                           )}
                         </>
@@ -345,9 +360,13 @@ export const ChatAssistantPanel: React.FC<ChatAssistantPanelProps> = ({
 
                 {isSending && !hasStreamingBubble && (
                   <div className="flex justify-start">
-                    <div className="inline-flex items-center gap-2 rounded-2xl px-3.5 py-2.5 bg-slate-50 border border-slate-200/80 text-xs text-slate-600">
+                    <div className="inline-flex flex-wrap items-center gap-2 rounded-2xl px-3.5 py-2.5 bg-slate-50 border border-slate-200/80 text-xs text-slate-600">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
                       <span>{streamingStage || '正在结合高德点位推理并重算路线...'}</span>
+                      <ModelSourceBadge
+                        modelSource={modelSource}
+                        fallbackReason={fallbackReason}
+                      />
                     </div>
                   </div>
                 )}

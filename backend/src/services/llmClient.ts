@@ -1,4 +1,5 @@
-import { getConfig, isLlmReady } from '../config.ts';
+import type { ModelSource, ModelSourceMeta } from '../../../shared/protocol.ts';
+import { getConfig, isLlmFallbackReady, isLlmReady } from '../config.ts';
 import { appendBackendLog, BackendError } from '../utils/httpServer.ts';
 
 export interface LlmToolSpec {
@@ -38,14 +39,59 @@ export type LlmChatMessage =
       content: string;
     };
 
-export interface LlmCompletionResult {
+export interface LlmCompletionResult extends ModelSourceMeta {
   content: string;
   toolCalls: LlmToolCall[];
+  /** 上游 finish_reason；length 表示输出被 max_tokens 截断 */
+  finishReason?: string;
 }
 
 export interface LlmStreamProgressInfo {
   generatedChars: number;
   toolName?: string;
+}
+
+export type LlmFallbackReason =
+  | 'local_upstream_error'
+  | 'local_timeout'
+  | 'invalid_response_json'
+  | 'output_truncated'
+  | 'missing_tool_calls'
+  | 'invalid_tool_arguments'
+  | 'invalid_tool_schema'
+  | 'invalid_plan_content';
+
+export interface LlmChatCompletionParams {
+  messages: LlmChatMessage[];
+  tools?: LlmToolSpec[];
+  toolChoice?: LlmToolChoice;
+  temperature?: number;
+  maxTokens?: number;
+  forceStream?: boolean;
+  signal?: AbortSignal;
+  onTextDelta?: (delta: string) => void;
+  onStreamProgress?: (info: LlmStreamProgressInfo) => void;
+  onRawContentProgress?: (rawCleanContent: string) => void;
+}
+
+export interface LlmRequestContext {
+  modelSource: ModelSource;
+  fallbackReason: LlmFallbackReason | null;
+  onModelSource?: (meta: Required<ModelSourceMeta>) => void;
+}
+
+export interface LlmAutoChatCompletionParams extends LlmChatCompletionParams {
+  context?: LlmRequestContext;
+  /** 当前轮必须调用任一工具时开启；缺失 tool_calls 会触发云端兜底 */
+  requireToolCalls?: boolean;
+  /** 业务结构校验，返回失败原因；null 表示结果可用 */
+  validateCompletion?: (result: LlmCompletionResult) => LlmFallbackReason | null;
+}
+
+interface LlmProviderConfig {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
 }
 
 const RETRYABLE_HTTP_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
@@ -281,6 +327,7 @@ export function extractStreamVisibleProse(rawAccumulated: string): string {
 interface ParsedUpstreamPayload {
   rawContent: string;
   rawToolCalls: unknown;
+  finishReason?: string;
   usage?: {
     prompt_tokens?: number;
     completion_tokens?: number;
@@ -304,6 +351,7 @@ async function consumeSseResponseStream(
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let rawContent = '';
+  let finishReason: string | undefined;
   let reasoningChars = 0;
   let emittedVisibleLen = 0;
   let lastProgressAt = 0;
@@ -322,6 +370,7 @@ async function consumeSseResponseStream(
 
     let chunk: {
       choices?: Array<{
+        finish_reason?: string | null;
         delta?: {
           content?: string | null;
           reasoning?: string | null;
@@ -353,6 +402,10 @@ async function consumeSseResponseStream(
 
     const choice = chunk.choices?.[0];
     if (!choice) return;
+
+    if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
+      finishReason = choice.finish_reason;
+    }
 
     const deltaReasoning =
       choice.delta?.reasoning ??
@@ -469,6 +522,7 @@ async function consumeSseResponseStream(
   return {
     rawContent,
     rawToolCalls: assembledToolCalls.length > 0 ? assembledToolCalls : undefined,
+    finishReason,
     usage,
   };
 }
@@ -477,30 +531,14 @@ async function consumeSseResponseStream(
  * 兼容 DeepSeek / 通义千问 / Ollama (qwen3:14b) / OpenAI 等端点的调用层。
  * 注意：对于无 tools 的 Ollama 请求默认强制开启 SSE 流式接收，确保首包数秒内到达，彻底免疫网关/Undici 300s 静默断连。
  */
-export async function callChatCompletion(params: {
-  messages: LlmChatMessage[];
-  tools?: LlmToolSpec[];
-  toolChoice?: LlmToolChoice;
-  temperature?: number;
-  maxTokens?: number;
-  forceStream?: boolean;
-  signal?: AbortSignal;
-  onTextDelta?: (delta: string) => void;
-  onStreamProgress?: (info: LlmStreamProgressInfo) => void;
-  onRawContentProgress?: (rawCleanContent: string) => void;
-}): Promise<LlmCompletionResult> {
+async function callChatCompletionForProvider(
+  params: LlmChatCompletionParams,
+  provider: LlmProviderConfig
+): Promise<LlmCompletionResult> {
   const cfg = getConfig();
-  if (!isLlmReady(cfg)) {
-    throw new BackendError(
-      'MISSING_CONFIG',
-      '后端尚未配置 LLM_API_KEY，请在 backend/.env 中填入大模型 API Key（支持 DeepSeek / 通义千问 / Ollama / OpenAI 等）',
-      503
-    );
-  }
-
-  const endpoint = `${cfg.llmBaseUrl}/chat/completions`;
-  const isOllamaTagModel = cfg.llmModel.includes(':');
-  const isHybridThinkingModel = /qwen3|deepseek-r1|qwq|gemma4/i.test(cfg.llmModel);
+  const endpoint = `${provider.baseUrl}/chat/completions`;
+  const isOllamaTagModel = provider.model.includes(':');
+  const isHybridThinkingModel = /qwen3|deepseek-r1|qwq|gemma4/i.test(provider.model);
   const hasTools = Boolean(params.tools && params.tools.length > 0);
   const wantStream = Boolean(
     params.forceStream ||
@@ -509,10 +547,10 @@ export async function callChatCompletion(params: {
       params.onRawContentProgress ||
       (isOllamaTagModel && !hasTools)
   );
-  const preparedMessages = prepareMessagesForModel(params.messages, cfg.llmModel);
+  const preparedMessages = prepareMessagesForModel(params.messages, provider.model);
   // Ollama /v1/chat/completions 忽略 prompt 内的 /no_think 软标签，必须通过顶层 reasoning_effort: "none" (+ think: false) 在引擎层关闭慢思考
   const body: Record<string, unknown> = {
-    model: cfg.llmModel,
+    model: provider.model,
     messages: preparedMessages,
     temperature: params.temperature ?? 0.3,
     ...(wantStream ? { stream: true } : {}),
@@ -563,7 +601,7 @@ export async function callChatCompletion(params: {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${cfg.llmApiKey}`,
+          Authorization: `Bearer ${provider.apiKey}`,
         },
         body: JSON.stringify(body),
         signal: combinedSignal,
@@ -583,6 +621,7 @@ export async function callChatCompletion(params: {
           const rawText = await res.text();
           let data: {
             choices?: Array<{
+              finish_reason?: string | null;
               message?: {
                 content?: string | null;
                 tool_calls?: unknown;
@@ -594,7 +633,7 @@ export async function callChatCompletion(params: {
             data = JSON.parse(rawText) as typeof data;
           } catch {
             appendBackendLog('ERROR', 'llm_call_failed', {
-              model: cfg.llmModel,
+              model: provider.model,
               attempt,
               durationMs: Date.now() - startedAt,
               reason: 'invalid_json_response',
@@ -616,6 +655,10 @@ export async function callChatCompletion(params: {
           parsedPayload = {
             rawContent: msg.content ?? '',
             rawToolCalls: msg.tool_calls,
+            finishReason:
+              typeof data.choices?.[0]?.finish_reason === 'string'
+                ? data.choices[0].finish_reason
+                : undefined,
             usage: data.usage,
           };
         }
@@ -629,7 +672,7 @@ export async function callChatCompletion(params: {
       const totalElapsedMs = Date.now() - overallStartedAt;
       if (params.signal?.aborted) {
         appendBackendLog('WARN', 'llm_call_cancelled', {
-          model: cfg.llmModel,
+          model: provider.model,
           attempt,
           durationMs,
         });
@@ -642,7 +685,7 @@ export async function callChatCompletion(params: {
       if (attempt < maxAttempts && hasEnoughBudgetToRetry) {
         const delayMs = computeBackoffMs(cfg.llmRetryBaseDelayMs, attempt);
         appendBackendLog('WARN', 'llm_retry', {
-          model: cfg.llmModel,
+          model: provider.model,
           attempt,
           maxAttempts,
           durationMs,
@@ -654,7 +697,7 @@ export async function callChatCompletion(params: {
         continue;
       }
       appendBackendLog('ERROR', 'llm_call_failed', {
-        model: cfg.llmModel,
+        model: provider.model,
         attempt,
         maxAttempts,
         durationMs,
@@ -718,7 +761,7 @@ export async function callChatCompletion(params: {
         const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
         const delayMs = Math.max(computeBackoffMs(cfg.llmRetryBaseDelayMs, attempt), retryAfterMs);
         appendBackendLog('WARN', 'llm_retry', {
-          model: cfg.llmModel,
+          model: provider.model,
           attempt,
           maxAttempts,
           durationMs,
@@ -730,7 +773,7 @@ export async function callChatCompletion(params: {
         continue;
       }
       appendBackendLog('ERROR', 'llm_call_failed', {
-        model: cfg.llmModel,
+        model: provider.model,
         attempt,
         maxAttempts,
         durationMs,
@@ -754,20 +797,200 @@ export async function callChatCompletion(params: {
     );
 
     appendBackendLog('INFO', 'llm_call', {
-      model: cfg.llmModel,
+      model: provider.model,
       attempt,
       stream: wantStream,
       durationMs,
+      finishReason: parsedPayload?.finishReason,
       promptTokens: parsedPayload?.usage?.prompt_tokens,
       completionTokens: parsedPayload?.usage?.completion_tokens,
       totalTokens: parsedPayload?.usage?.total_tokens,
       toolCallCount: normalized.toolCalls.length,
     });
 
-    return normalized;
+    return { ...normalized, finishReason: parsedPayload?.finishReason };
   }
 
   throw new BackendError('LLM_UPSTREAM_ERROR', '大模型调用失败，请稍后重试', 502);
+}
+
+export async function callChatCompletion(
+  params: LlmChatCompletionParams
+): Promise<LlmCompletionResult> {
+  const cfg = getConfig();
+  if (!isLlmReady(cfg)) {
+    throw new BackendError(
+      'MISSING_CONFIG',
+      '后端尚未配置 LLM_API_KEY，请在 backend/.env 中填入大模型 API Key（支持 DeepSeek / 通义千问 / Ollama / OpenAI 等）',
+      503
+    );
+  }
+  return callChatCompletionForProvider(params, {
+    apiKey: cfg.llmApiKey,
+    baseUrl: cfg.llmBaseUrl,
+    model: cfg.llmModel,
+  });
+}
+
+export function getLlmModelSourceMeta(
+  context: LlmRequestContext
+): Required<ModelSourceMeta> {
+  return {
+    model_source: context.modelSource,
+    fallback_reason: context.fallbackReason,
+  };
+}
+
+export function createLlmRequestContext(
+  onModelSource?: (meta: Required<ModelSourceMeta>) => void
+): LlmRequestContext {
+  const context: LlmRequestContext = {
+    modelSource: 'local',
+    fallbackReason: null,
+    onModelSource,
+  };
+  onModelSource?.(getLlmModelSourceMeta(context));
+  return context;
+}
+
+function classifyLocalFailure(err: unknown): LlmFallbackReason {
+  if (err instanceof BackendError) {
+    if (err.code === 'LLM_TIMEOUT') return 'local_timeout';
+    if (err.message.includes('合法 JSON')) return 'invalid_response_json';
+  }
+  return 'local_upstream_error';
+}
+
+function validateCommonOutput(
+  result: LlmCompletionResult,
+  opts: { requireToolCalls?: boolean; requiresStructuredOutput?: boolean }
+): LlmFallbackReason | null {
+  // 结构化输出（行程/工具调用）被 max_tokens 截断时必然是残缺内容，直接判截断，避免误报 schema 非法
+  if (opts.requiresStructuredOutput && result.finishReason === 'length') {
+    return 'output_truncated';
+  }
+  if (opts.requireToolCalls && result.toolCalls.length === 0) {
+    return 'missing_tool_calls';
+  }
+  for (const call of result.toolCalls) {
+    try {
+      JSON.parse(call.function.arguments || '{}');
+    } catch {
+      return 'invalid_tool_arguments';
+    }
+  }
+  return null;
+}
+
+/**
+ * 固定 auto 策略：本地主模型先执行既有网络重试，随后做公共与业务结构校验。
+ * 文本统一缓冲到校验通过后展示；一旦切换云端，同一请求的后续轮次保持云端。
+ */
+export async function callChatCompletionWithFallback(
+  params: LlmAutoChatCompletionParams
+): Promise<LlmCompletionResult> {
+  const {
+    context = createLlmRequestContext(),
+    requireToolCalls,
+    validateCompletion,
+    ...rawParams
+  } = params;
+  const cfg = getConfig();
+
+  const execute = async (
+    source: ModelSource
+  ): Promise<
+    | { ok: true; result: LlmCompletionResult }
+    | { ok: false; reason: LlmFallbackReason }
+  > => {
+    const bufferedDeltas: string[] = [];
+    const requestParams: LlmChatCompletionParams = {
+      ...rawParams,
+      onTextDelta: rawParams.onTextDelta
+        ? (delta) => bufferedDeltas.push(delta)
+        : undefined,
+    };
+
+    const result =
+      source === 'local'
+        ? await callChatCompletion(requestParams)
+        : await callChatCompletionForProvider(requestParams, {
+            apiKey: cfg.llmFallbackApiKey,
+            baseUrl: cfg.llmFallbackBaseUrl,
+            model: cfg.llmFallbackModel,
+          });
+    const reason =
+      validateCommonOutput(result, {
+        requireToolCalls,
+        requiresStructuredOutput: Boolean(validateCompletion || requireToolCalls),
+      }) ??
+      validateCompletion?.(result) ??
+      null;
+    if (reason) return { ok: false, reason };
+
+    if (bufferedDeltas.length === 0 && rawParams.onTextDelta && result.toolCalls.length === 0) {
+      const visible = extractStreamVisibleProse(result.content);
+      if (visible) bufferedDeltas.push(visible);
+    }
+    for (const delta of bufferedDeltas) rawParams.onTextDelta?.(delta);
+    return {
+      ok: true,
+      result: { ...result, ...getLlmModelSourceMeta(context) },
+    };
+  };
+
+  if (context.modelSource === 'local') {
+    let fallbackReason: LlmFallbackReason;
+    try {
+      const local = await execute('local');
+      if (local.ok) return local.result;
+      fallbackReason = local.reason;
+    } catch (err) {
+      if (rawParams.signal?.aborted) throw err;
+      fallbackReason = classifyLocalFailure(err);
+    }
+
+    if (!isLlmFallbackReady(cfg)) {
+      throw new BackendError(
+        'LLM_FALLBACK_NOT_CONFIGURED',
+        '本地模型调用或输出校验失败，且后端未完整配置 LLM_FALLBACK_BASE_URL / LLM_FALLBACK_MODEL / LLM_FALLBACK_API_KEY',
+        503
+      );
+    }
+    context.modelSource = 'cloud';
+    context.fallbackReason = fallbackReason;
+    appendBackendLog('WARN', 'llm_fallback_started', {
+      reason: fallbackReason,
+      fallbackModel: cfg.llmFallbackModel,
+    });
+    context.onModelSource?.(getLlmModelSourceMeta(context));
+  }
+
+  try {
+    const cloud = await execute('cloud');
+    if (cloud.ok) return cloud.result;
+    throw new BackendError(
+      'LLM_FALLBACK_FAILED',
+      cloud.reason === 'output_truncated'
+        ? '模型输出被长度限制截断（finish_reason=length），请重试或减少行程天数'
+        : `云端兜底输出仍未通过校验（${cloud.reason}）`,
+      502
+    );
+  } catch (err) {
+    if (rawParams.signal?.aborted) throw err;
+    appendBackendLog('ERROR', 'llm_fallback_failed', {
+      reason: context.fallbackReason,
+      detail: err instanceof Error ? err.message : String(err ?? ''),
+    });
+    if (err instanceof BackendError && err.code === 'LLM_FALLBACK_FAILED') {
+      throw err;
+    }
+    throw new BackendError(
+      'LLM_FALLBACK_FAILED',
+      '本地模型输出异常，云端兜底也未能生成有效结果，请稍后重试',
+      502
+    );
+  }
 }
 
 /** 从模型输出文本中稳健提取 JSON 对象（剥离 ```json 代码块围栏与前后说明文字） */

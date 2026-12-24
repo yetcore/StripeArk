@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { closeCacheDb } from './cache/sqliteCache.ts';
 import { closeUserDb } from './services/userStore.ts';
-import { getConfig, isAmapReady, isLlmReady } from './config.ts';
+import { getConfig, isAmapReady, isLlmFallbackReady, isLlmReady } from './config.ts';
 import { dispatchApiRequest } from './routes/apiRoutes.ts';
 import { applyCorsHeaders, sendApiError, setRequestId } from './utils/httpServer.ts';
 
@@ -54,7 +54,11 @@ server.listen(cfg.port, cfg.host, () => {
       lanHint ? ` | 局域网 ${lanHint}` : ''
     } (AMAP_WEB_SERVICE_KEY: ${
       isAmapReady(cfg) ? '已就绪' : '待配置'
-    }, LLM_API_KEY: ${isLlmReady(cfg) ? `已就绪 [${cfg.llmModel}]` : '待配置'})`
+    }, LLM_API_KEY: ${isLlmReady(cfg) ? `已就绪 [${cfg.llmModel}]` : '待配置'}, 云端兜底: ${
+      isLlmFallbackReady(cfg)
+        ? `${cfg.llmFallbackBaseUrl === cfg.llmBaseUrl && cfg.llmFallbackModel === cfg.llmModel ? '⚠️ 与主模型完全相同（兜底无效，建议换模型）' : `已就绪 [${cfg.llmFallbackModel}]`}`
+        : '待配置'
+    })`
   );
 });
 

@@ -65,9 +65,13 @@ jobs:
       - name: Validate build artifacts
         run: |
           test -f frontend/dist/index.html
-          if [ -z "${{ secrets.VITE_AMAP_JS_KEY }}" ]; then
-            echo "::error::缺少仓库 Secret VITE_AMAP_JS_KEY，构建出的前端将无法加载高德地图"
-            exit 1
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.ref }}" = "refs/heads/deploy" ]; then
+            if [ -z "${{ secrets.VITE_AMAP_JS_KEY }}" ]; then
+              echo "::error::缺少仓库 Secret VITE_AMAP_JS_KEY，构建出的前端将无法加载高德地图"
+              exit 1
+            fi
+          else
+            echo "::notice::当前仅执行 CI，不执行部署，跳过地图 Secret 必需校验"
           fi
 
       - name: Package release bundle

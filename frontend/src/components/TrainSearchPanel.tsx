@@ -10,6 +10,7 @@ import {
   MapPin,
   Navigation,
   Search,
+  Ticket,
   TrainFront,
   X,
 } from 'lucide-react';
@@ -23,6 +24,7 @@ import type {
 import { searchTrains } from '@/services/api';
 import { useTripStore } from '@/stores/tripStore';
 import { formatDistance, formatDuration, getTodayDateStr } from '@/utils/format';
+import { buildTrainBookingLinks } from '@/utils/trainBooking';
 import {
   buildAmapMarkerUri,
   buildAmapNavigationToUri,
@@ -571,6 +573,13 @@ export const TrainSearchPanel: React.FC<{ plan: TripPlan }> = ({ plan }) => {
                 activeBound?.seat_label ===
                   (chosenSpace?.label ?? '二等座/参考');
               const viaExpanded = expandedViaKey === cardKey;
+              const bookingLinks = buildTrainBookingLinks({
+                fromStation: train.departure_station,
+                toStation: train.arrival_station,
+                date: queryDate,
+              });
+              const railBooking = bookingLinks[0];
+              const ctripBooking = bookingLinks[1];
 
               return (
                 <div
@@ -799,28 +808,53 @@ export const TrainSearchPanel: React.FC<{ plan: TripPlan }> = ({ plan }) => {
                         )}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleToggleBindTicket(train, chosenSpace)}
-                      className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-bold transition ${
-                        isBound
-                          ? 'bg-cyan-600 text-white shadow-sm hover:bg-cyan-700'
-                          : 'bg-white border border-cyan-300 text-cyan-800 hover:bg-cyan-50'
-                      }`}
-                    >
-                      {isBound ? (
-                        <>
-                          <Check className="w-3.5 h-3.5" />
-                          已选为{direction === 'outbound' ? '去程' : '返程'}（¥
-                          {displayPrice}）
-                        </>
-                      ) : (
-                        <>
-                          选为{direction === 'outbound' ? '去程' : '返程'} · 计入预算
-                          {displayPrice > 0 ? ` ¥${displayPrice}` : ''}
-                        </>
+                    <div className="flex items-center gap-2 ml-auto">
+                      {railBooking && (
+                        <a
+                          href={railBooking.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={`在 12306 查询 ${train.departure_station} → ${train.arrival_station} 余票并下单`}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-bold bg-amber-500 text-white shadow-sm hover:bg-amber-600 transition"
+                        >
+                          <Ticket className="w-3.5 h-3.5" />
+                          去订票
+                        </a>
                       )}
-                    </button>
+                      {ctripBooking && (
+                        <a
+                          href={ctripBooking.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="在携程火车票查询该线路"
+                          className="text-[11px] font-semibold text-slate-500 hover:text-cyan-700 hover:underline"
+                        >
+                          携程
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleToggleBindTicket(train, chosenSpace)}
+                        className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-bold transition ${
+                          isBound
+                            ? 'bg-cyan-600 text-white shadow-sm hover:bg-cyan-700'
+                            : 'bg-white border border-cyan-300 text-cyan-800 hover:bg-cyan-50'
+                        }`}
+                      >
+                        {isBound ? (
+                          <>
+                            <Check className="w-3.5 h-3.5" />
+                            已选为{direction === 'outbound' ? '去程' : '返程'}（¥
+                            {displayPrice}）
+                          </>
+                        ) : (
+                          <>
+                            选为{direction === 'outbound' ? '去程' : '返程'} · 计入预算
+                            {displayPrice > 0 ? ` ¥${displayPrice}` : ''}
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   {/* 经停站折叠明细 */}

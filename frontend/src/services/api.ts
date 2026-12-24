@@ -3,7 +3,11 @@ import {
   SHARE_API_ENDPOINTS,
   STREAM_API_ENDPOINTS,
   TRAIN_API_ENDPOINTS,
+  FLIGHT_API_ENDPOINTS,
+  type FlightSearchData,
+  type FlightSearchQuery,
   type HealthData,
+  type ModelSourceMeta,
   type POIDetail,
   type POIItem,
   type POISearchQuery,
@@ -51,6 +55,7 @@ export async function createTripPlanStream(
   opts?: {
     signal?: AbortSignal;
     onStage?: (stage: string) => void;
+    onModelSource?: (meta: ModelSourceMeta) => void;
   }
 ): Promise<TripPlan> {
   return requestSseStream<TripPlan>(STREAM_API_ENDPOINTS.TRIP_PLAN_STREAM, {
@@ -58,6 +63,7 @@ export async function createTripPlanStream(
     signal: opts?.signal,
     timeoutMs: 380_000,
     onStage: opts?.onStage,
+    onModelSource: opts?.onModelSource,
   });
 }
 
@@ -81,6 +87,7 @@ export async function chatTripPlanStream(
     signal?: AbortSignal;
     onStage?: (stage: string) => void;
     onDelta?: (delta: string) => void;
+    onModelSource?: (meta: ModelSourceMeta) => void;
   }
 ): Promise<TripChatData> {
   return requestSseStream<TripChatData>(STREAM_API_ENDPOINTS.TRIP_CHAT_STREAM, {
@@ -89,6 +96,7 @@ export async function chatTripPlanStream(
     timeoutMs: 380_000,
     onStage: opts?.onStage,
     onDelta: opts?.onDelta,
+    onModelSource: opts?.onModelSource,
   });
 }
 
@@ -196,6 +204,24 @@ export async function searchTrains(
       destination: query.destination,
       date: query.date,
       dest_anchor: query.dest_anchor,
+    },
+    signal,
+    timeoutMs: 35_000,
+    retryOnRateLimit: true,
+  });
+}
+
+/** [F1] GET /api/map/flights —— 城市→机场解析与携程/去哪儿/Google Flights 精确查询链接（不含票价与航班号） */
+export async function searchFlights(
+  query: FlightSearchQuery,
+  signal?: AbortSignal
+): Promise<FlightSearchData> {
+  return requestApi<FlightSearchData>(FLIGHT_API_ENDPOINTS.SEARCH, {
+    method: 'GET',
+    query: {
+      origin: query.origin,
+      destination: query.destination,
+      date: query.date,
     },
     signal,
     timeoutMs: 35_000,

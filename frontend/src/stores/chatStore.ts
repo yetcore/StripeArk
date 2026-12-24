@@ -142,6 +142,8 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       set({ chatError: '请先生成一份初始行程，再进行对话微调' });
       return;
     }
+    // 新一轮对话开始时先回到默认本地模型，等待服务端事件或 done 负载确认实际来源
+    useTripStore.getState().resetModelSource();
 
     const nowIso = new Date().toISOString();
     const userMsg: UiChatMessage = {
@@ -206,8 +208,15 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
               ),
             }));
           },
+          onModelSource: (meta) => {
+            useTripStore.getState().setModelSourceMeta(meta);
+          },
         }
       );
+
+      if (res.model_source !== undefined || res.fallback_reason !== undefined) {
+        useTripStore.getState().setModelSourceMeta(res);
+      }
 
       if (res.updated && res.trip_plan) {
         useTripStore.getState().applyAiUpdatedPlan(res.trip_plan, activeDay);

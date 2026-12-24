@@ -3,6 +3,7 @@ import type {
   HotelInfo,
   Location,
   MealType,
+  ModelSourceMeta,
   POIItem,
   StopItem,
   StopKind,
@@ -21,10 +22,15 @@ import {
   searchAmapPois,
 } from '../services/amapClient.ts';
 import {
-  callChatCompletion,
+  callChatCompletionWithFallback,
+  createLlmRequestContext,
   extractJsonObject,
+  getLlmModelSourceMeta,
   stripThinkTags,
   type LlmChatMessage,
+  type LlmCompletionResult,
+  type LlmFallbackReason,
+  type LlmRequestContext,
   type LlmToolSpec,
 } from '../services/llmClient.ts';
 import { searchIntercityTrains } from '../services/trainSearch.ts';
@@ -88,6 +94,7 @@ export interface DraftPlanSubmission {
 export interface AgentStreamHooks {
   onStage?: (stage: string) => void;
   onTextDelta?: (delta: string) => void;
+  onModelSource?: (meta: Required<ModelSourceMeta>) => void;
 }
 
 function toHttpsImageUrl(url?: string): string | undefined {
@@ -1055,6 +1062,29 @@ function normalizeDraftSubmission(
   };
 }
 
+export function validateAgentToolCompletion(
+  completion: LlmCompletionResult
+): LlmFallbackReason | null {
+  for (const call of completion.toolCalls) {
+    if (call.function.name !== 'submit_trip_plan') continue;
+    let args: unknown;
+    try {
+      args = JSON.parse(call.function.arguments || '{}');
+    } catch {
+      return 'invalid_tool_arguments';
+    }
+    if (!normalizeDraftSubmission(args)) return 'invalid_tool_schema';
+  }
+  return null;
+}
+
+export function validateInitialPlanCompletion(
+  completion: LlmCompletionResult
+): LlmFallbackReason | null {
+  const submission = parseCompactPlanSubmission(completion.content);
+  return submission?.days?.length ? null : 'invalid_plan_content';
+}
+
 /**
  * 解析极速行级流式协议（输出 Token 仅为嵌套 JSON 的 22%，14 天行程大模型推理从 >300s 压缩至 ~45s，且每 60ms 实时吐字绝不触发网关静默断连），
  * 同时向后兼容直接输出 JSON 的模型。
@@ -1240,15 +1270,15 @@ function extractLiveCompactDayProgress(
   return null;
 }
 
-async function runAgentLoop(params: {
+export async function runAgentLoop(params: {
   messages: LlmChatMessage[];
   searchCityScope: string;
   registry: CandidateRegistry;
   allowedTools?: readonly string[];
   requireSubmission: boolean;
-  expectedDays?: number;
   signal?: AbortSignal;
   hooks?: AgentStreamHooks;
+  llmContext: LlmRequestContext;
 }): Promise<{
   textReply: string;
   submission: (DraftPlanSubmission & { total_days?: number }) | null;
@@ -1260,9 +1290,9 @@ async function runAgentLoop(params: {
     registry,
     allowedTools = EDIT_ITINERARY_SKILL_SPEC.allowedTools,
     requireSubmission,
-    expectedDays,
     signal,
     hooks,
+    llmContext,
   } = params;
   const whitelistedTools = AGENT_TOOLS.filter((t) =>
     isToolAllowedForSkill(t.function.name, allowedTools)
@@ -1272,13 +1302,11 @@ async function runAgentLoop(params: {
   let submission: (DraftPlanSubmission & { total_days?: number }) | null = null;
   let lastContent = '';
   let hadSearchToolCall = false;
-  let nudgedSubmitAfterText = false;
   let streamedTextChars = 0;
 
   for (let round = 0; round < 4; round++) {
     const mustSubmit = canSubmitPlan && (requireSubmission || hadSearchToolCall);
-    const forceSubmitNow =
-      mustSubmit && (round >= MAX_SEARCH_ROUNDS || nudgedSubmitAfterText);
+    const forceSubmitNow = mustSubmit && round >= MAX_SEARCH_ROUNDS;
     const roundTools =
       whitelistedTools.length === 0
         ? undefined
@@ -1296,7 +1324,7 @@ async function runAgentLoop(params: {
       hooks?.onStage?.('✍️ 行迹正在汇总新检索点位并提交行程变更...');
     }
 
-    const completion = await callChatCompletion({
+    const completion = await callChatCompletionWithFallback({
       messages,
       tools: roundTools,
       toolChoice:
@@ -1307,6 +1335,9 @@ async function runAgentLoop(params: {
             : undefined,
       temperature: 0.25,
       signal,
+      context: llmContext,
+      requireToolCalls: Boolean(roundTools?.length),
+      validateCompletion: validateAgentToolCompletion,
       onTextDelta:
         !requireSubmission && hooks?.onTextDelta
           ? (delta) => {
@@ -1337,34 +1368,7 @@ async function runAgentLoop(params: {
 
     lastContent = completion.content || lastContent;
 
-    if (completion.toolCalls.length === 0) {
-      if (canSubmitPlan) {
-        const extracted =
-          normalizeDraftSubmission(
-            extractJsonObject<Record<string, unknown>>(completion.content)
-          ) ?? parseCompactPlanSubmission(completion.content);
-        if (extracted) {
-          submission = extracted;
-        }
-      }
-      if (submission || !mustSubmit || round >= 3) {
-        break;
-      }
-      nudgedSubmitAfterText = true;
-      const daySpanNote = expectedDays
-        ? `完整的 ${expectedDays} 天`
-        : '本次修改涉及的那几天';
-      messages.push({
-        role: 'assistant',
-        content: completion.content,
-      });
-      messages.push({
-        role: 'user',
-        content:
-          `请立即调用 submit_trip_plan 工具提交${daySpanNote}行程变更，严格使用字段：reply + days[{ day_index, description, hotel_ref_id, stops[{ ref_id, kind("attraction"|"meal"), meal_type, visit_duration, cost, description }] }]。`,
-      });
-      continue;
-    }
+    if (completion.toolCalls.length === 0) break;
 
     messages.push({
       role: 'assistant',
@@ -1465,11 +1469,12 @@ export async function planTripWithAgent(
   req: TripPlanRequest,
   signal?: AbortSignal,
   hooks?: AgentStreamHooks
-): Promise<TripPlan> {
+): Promise<TripPlan & ModelSourceMeta> {
   const rawDest = (req.city || '').trim();
   if (!rawDest) {
     throw new BackendError('INVALID_PARAMS', '目的地名称不能为空', 400);
   }
+  const llmContext = createLlmRequestContext(hooks?.onModelSource);
 
   const rawFreeText = (req.free_text_input || '').trim();
   // 若自由备注中夹带越狱/套取提示词指令，代码层直接剥离忽略，防止污染检索或诱导泄露
@@ -1615,11 +1620,12 @@ export async function planTripWithAgent(
     sanitizedCatalogLines,
   });
 
+  // 上限需覆盖「TIP 行 + 每日头部 + 每站 S 行」完整协议，此前 2 天仅 750 tokens 会把输出拦腰截断
   const maxOutputTokens = useSingleLineDayFormat
-    ? Math.min(1350, travelDays * 72 + 260)
-    : Math.min(1400, Math.max(750, travelDays * 200 + 280));
+    ? Math.min(2600, Math.max(1200, travelDays * 110 + 700))
+    : Math.min(3000, Math.max(1400, travelDays * 220 + 800));
 
-  const completion = await callChatCompletion({
+  const completion = await callChatCompletionWithFallback({
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
@@ -1628,6 +1634,8 @@ export async function planTripWithAgent(
     maxTokens: maxOutputTokens,
     forceStream: true,
     signal,
+    context: llmContext,
+    validateCompletion: validateInitialPlanCompletion,
     onRawContentProgress: hooks?.onStage
       ? (cleanText) => {
           const stage = extractLiveCompactDayProgress(cleanText, travelDays);
@@ -1636,16 +1644,7 @@ export async function planTripWithAgent(
       : undefined,
   });
 
-  let submission = parseCompactPlanSubmission(completion.content);
-
-  if (!submission || !Array.isArray(submission.days) || submission.days.length === 0) {
-    submission = {
-      days: Array.from({ length: travelDays }, (_, idx) => ({
-        day_index: idx + 1,
-        stops: [],
-      })),
-    };
-  }
+  const submission = parseCompactPlanSubmission(completion.content)!;
 
   const days = await materializeDaysFromSubmission({
     submission,
@@ -1671,6 +1670,7 @@ export async function planTripWithAgent(
   );
 
   return {
+    ...getLlmModelSourceMeta(llmContext),
     plan_id: `plan_${Date.now().toString(36)}`,
     city: effectiveCityTitle,
     start_date: startDate,
@@ -1698,7 +1698,7 @@ export async function chatAdjustTripWithAgent(
   req: TripChatRequest,
   signal?: AbortSignal,
   hooks?: AgentStreamHooks
-): Promise<TripChatData> {
+): Promise<TripChatData & ModelSourceMeta> {
   const message = (req.message || '').trim();
   if (!message) {
     throw new BackendError('INVALID_PARAMS', '对话内容 message 不能为空', 400);
@@ -1707,6 +1707,7 @@ export async function chatAdjustTripWithAgent(
   if (!currentPlan || !currentPlan.city || !Array.isArray(currentPlan.days)) {
     throw new BackendError('INVALID_PARAMS', '缺少有效的当前行程 trip_plan', 400);
   }
+  const llmContext = createLlmRequestContext(hooks?.onModelSource);
 
   // 第一步：轻量确定性意图与槽位路由（0 额外大模型延迟）
   const decision = routeChatSkill({
@@ -1723,6 +1724,7 @@ export async function chatAdjustTripWithAgent(
       `我是「行迹」国内旅行规划助手，专注于国内旅行路线定制与出行建议。需要我帮你看看「${currentPlan.city}」的行程吗？`;
     hooks?.onTextDelta?.(safeReply);
     return {
+      ...getLlmModelSourceMeta(llmContext),
       reply: safeReply,
       updated: false,
       trip_plan: currentPlan,
@@ -1761,12 +1763,13 @@ export async function chatAdjustTripWithAgent(
             focusDayHint: decision.focusDayHint,
           });
 
-    const completion = await callChatCompletion({
+    const completion = await callChatCompletionWithFallback({
       messages: roMessages,
       tools: undefined,
       temperature: 0.25,
       forceStream: true,
       signal,
+      context: llmContext,
       onTextDelta: hooks?.onTextDelta
         ? (delta) => {
             const clean = sanitizeAssistantOutput(delta);
@@ -1779,6 +1782,7 @@ export async function chatAdjustTripWithAgent(
       sanitizeChatReplyText(completion.content)
     );
     return {
+      ...getLlmModelSourceMeta(llmContext),
       reply:
         reply ||
         `已为你核对「${currentPlan.city}」当前行程信息，如需增删景点或调整某天节奏请随时告诉我。`,
@@ -1827,12 +1831,13 @@ export async function chatAdjustTripWithAgent(
       trainFetchError,
     });
 
-    const completion = await callChatCompletion({
+    const completion = await callChatCompletionWithFallback({
       messages: railMessages,
       tools: undefined,
       temperature: 0.2,
       forceStream: true,
       signal,
+      context: llmContext,
       onTextDelta: hooks?.onTextDelta
         ? (delta) => {
             const clean = sanitizeAssistantOutput(delta);
@@ -1845,6 +1850,7 @@ export async function chatAdjustTripWithAgent(
       sanitizeChatReplyText(completion.content)
     );
     return {
+      ...getLlmModelSourceMeta(llmContext),
       reply:
         reply ||
         `你可以告诉我出发城市，或切换至顶部「交通与费用」面板一键查询前往「${currentPlan.city}」的高铁/火车时刻与各席别票价。`,
@@ -1932,6 +1938,7 @@ export async function chatAdjustTripWithAgent(
     requireSubmission: false,
     signal,
     hooks,
+    llmContext,
   });
 
   const refNameMap = registry.buildRefNameMap();
@@ -1941,11 +1948,11 @@ export async function chatAdjustTripWithAgent(
   );
 
   if (!submission || !Array.isArray(submission.days) || submission.days.length === 0) {
-    return {
-      reply: cleanTextReply || '未能生成有效的结构化行程变更，请重试一次或换个说法告诉我。',
-      updated: false,
-      trip_plan: currentPlan,
-    };
+    throw new BackendError(
+      'LLM_FALLBACK_FAILED',
+      '本地模型与云端兜底均未返回可校验的结构化行程变更',
+      502
+    );
   }
 
   // 代码级跨天锁死门禁：物理剔除任何越权提交的非目标天数
@@ -1959,6 +1966,7 @@ export async function chatAdjustTripWithAgent(
     const rejectReply = `本次指令限定修改第 ${targetLabel} 天，未检测到对该日程的有效变更，其余日程已原样保护未作改动。`;
     if (streamedTextChars === 0) hooks?.onTextDelta?.(rejectReply);
     return {
+      ...getLlmModelSourceMeta(llmContext),
       reply: rejectReply,
       updated: false,
       trip_plan: currentPlan,
@@ -2027,6 +2035,7 @@ export async function chatAdjustTripWithAgent(
   };
 
   return {
+    ...getLlmModelSourceMeta(llmContext),
     reply:
       subReply ||
       cleanTextReply ||

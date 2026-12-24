@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { ApiErrorCode, ApiResponse } from '../../../shared/protocol.ts';
+import type { ApiErrorCode, ApiResponse, ModelSourceMeta } from '../../../shared/protocol.ts';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 边界 #16：2MB 请求体上限防护
 const MAX_LOG_BYTES = 5 * 1024 * 1024;  // 日志文件超 5MB 自动轮转截断
@@ -220,6 +220,7 @@ export function createRequestAbortSignal(
 export interface SseStreamChannel {
   sendStage: (stage: string) => void;
   sendDelta: (delta: string) => void;
+  sendModelSource: (meta: Required<ModelSourceMeta>) => void;
   sendDone: <T>(data: T) => void;
   sendError: (err: unknown) => void;
   close: () => void;
@@ -270,6 +271,9 @@ export function startSseStream(res: ServerResponse): SseStreamChannel {
     },
     sendDelta: (delta) => {
       if (delta) writeEvent('delta', { delta });
+    },
+    sendModelSource: (meta) => {
+      writeEvent('model_source', meta);
     },
     sendDone: (data) => {
       writeEvent('done', { data });

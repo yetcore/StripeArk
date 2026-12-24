@@ -4,6 +4,7 @@ import {
   SHARE_API_ENDPOINTS,
   STREAM_API_ENDPOINTS,
   TRAIN_API_ENDPOINTS,
+  FLIGHT_API_ENDPOINTS,
   type HealthData,
   type RouteCalcRequest,
   type ShareCreateRequest,
@@ -29,6 +30,7 @@ import {
   searchAmapPois,
 } from '../services/amapClient.ts';
 import { searchIntercityTrains } from '../services/trainSearch.ts';
+import { searchIntercityFlights } from '../services/flightSearch.ts';
 import {
   BackendError,
   createRequestAbortSignal,
@@ -123,9 +125,15 @@ export async function dispatchApiRequest(
     // 先占并发名额，再扣配额：因并发满载被拒的请求不消耗用户/游客额度
     const release = llmConcurrency.acquire();
     try {
-      enforcePlanQuotaOrAuth(identity);
-      const plan = await planTripWithAgent(body, signal);
-      sendApiSuccess(res, plan, '旅行计划生成成功');
+      const quota = enforcePlanQuotaOrAuth(identity);
+      try {
+        const plan = await planTripWithAgent(body, signal);
+        sendApiSuccess(res, plan, '旅行计划生成成功');
+      } catch (err) {
+        // 生成失败（含上游异常/输出不可用/取消）不消耗用户额度
+        quota.refund();
+        throw err;
+      }
     } finally {
       release();
     }
@@ -147,13 +155,20 @@ export async function dispatchApiRequest(
     // 先占并发名额，再扣当日配额：因并发满载被拒的请求不消耗用户额度
     const release = llmConcurrency.acquire();
     try {
+      const chatKey = `chat:${identity.key}`;
       enforceLimit(
         chatDailyQuota,
-        `chat:${identity.key}`,
+        chatKey,
         `AI 调行程次数已达当前上限（每 24 小时 ${chatDailyQuota.limit} 次）`
       );
-      const result = await chatAdjustTripWithAgent(body, signal);
-      sendApiSuccess(res, result);
+      try {
+        const result = await chatAdjustTripWithAgent(body, signal);
+        sendApiSuccess(res, result);
+      } catch (err) {
+        // 对话调行程失败时归还额度
+        chatDailyQuota.refund(chatKey);
+        throw err;
+      }
     } finally {
       release();
     }
@@ -170,15 +185,18 @@ export async function dispatchApiRequest(
 
     const release = llmConcurrency.acquire();
     try {
-      enforcePlanQuotaOrAuth(identity);
+      const quota = enforcePlanQuotaOrAuth(identity);
       const sse = startSseStream(res);
       try {
         sse.sendStage('🚀 已建立实时流式通道，正在准备目的地检索...');
         const plan = await planTripWithAgent(body, signal, {
           onStage: sse.sendStage,
+          onModelSource: sse.sendModelSource,
         });
         sse.sendDone(plan);
       } catch (err) {
+        // 未产出有效行程即失败时归还额度，避免「失败仍扣次数」
+        quota.refund();
         sse.sendError(err);
       }
     } finally {
@@ -201,9 +219,10 @@ export async function dispatchApiRequest(
     const body = parseBody<TripChatRequest>(tripChatRequestSchema, rawBody);
     const release = llmConcurrency.acquire();
     try {
+      const chatKey = `chat:${identity.key}`;
       enforceLimit(
         chatDailyQuota,
-        `chat:${identity.key}`,
+        chatKey,
         `AI 调行程次数已达当前上限（每 24 小时 ${chatDailyQuota.limit} 次）`
       );
       const sse = startSseStream(res);
@@ -212,9 +231,12 @@ export async function dispatchApiRequest(
         const result = await chatAdjustTripWithAgent(body, signal, {
           onStage: sse.sendStage,
           onTextDelta: sse.sendDelta,
+          onModelSource: sse.sendModelSource,
         });
         sse.sendDone(result);
       } catch (err) {
+        // 对话调行程失败时归还额度
+        chatDailyQuota.refund(chatKey);
         sse.sendError(err);
       }
     } finally {
@@ -419,6 +441,25 @@ export async function dispatchApiRequest(
         destination,
         date,
         dest_anchor: destAnchor,
+      },
+      signal
+    );
+    sendApiSuccess(res, data);
+    return;
+  }
+
+  // ============ 扩展协议：跨城航班精确外部查询 v5 ============
+  // [F1] GET /api/map/flights?origin=...&destination=...&date=...
+  if (method === 'GET' && pathname === FLIGHT_API_ENDPOINTS.SEARCH) {
+    enforceLimit(mapLimiter, resolveIdentity(req).key, '航班查询过于频繁');
+    const origin = (parsedUrl.searchParams.get('origin') || '').trim();
+    const destination = (parsedUrl.searchParams.get('destination') || '').trim();
+    const date = (parsedUrl.searchParams.get('date') || '').trim() || undefined;
+    const data = await searchIntercityFlights(
+      {
+        origin,
+        destination,
+        date,
       },
       signal
     );

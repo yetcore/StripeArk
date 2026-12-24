@@ -46,6 +46,10 @@ export interface AppConfig {
   llmApiKey: string;
   llmBaseUrl: string;
   llmModel: string;
+  /** 本地主模型失效时使用的云端 OpenAI 兼容兜底接口 */
+  llmFallbackApiKey: string;
+  llmFallbackBaseUrl: string;
+  llmFallbackModel: string;
   sqliteCachePath: string;
   jwtSecret: string;
   /** 单次大模型调用超时（毫秒） */
@@ -116,6 +120,9 @@ export function getConfig(): AppConfig {
       .trim()
       .replace(/\/$/, ''),
     llmModel: (process.env.LLM_MODEL || 'deepseek-chat').trim(),
+    llmFallbackApiKey: (process.env.LLM_FALLBACK_API_KEY || '').trim(),
+    llmFallbackBaseUrl: (process.env.LLM_FALLBACK_BASE_URL || '').trim().replace(/\/$/, ''),
+    llmFallbackModel: (process.env.LLM_FALLBACK_MODEL || '').trim(),
     sqliteCachePath: path.isAbsolute(cacheRel)
       ? cacheRel
       : path.resolve(BACKEND_ROOT, cacheRel),
@@ -152,6 +159,15 @@ export function isAmapReady(cfg = getConfig()): boolean {
 
 export function isLlmReady(cfg = getConfig()): boolean {
   return Boolean(cfg.llmApiKey && !PLACEHOLDERS.has(cfg.llmApiKey));
+}
+
+export function isLlmFallbackReady(cfg = getConfig()): boolean {
+  return Boolean(
+    cfg.llmFallbackApiKey &&
+      !PLACEHOLDERS.has(cfg.llmFallbackApiKey) &&
+      cfg.llmFallbackBaseUrl &&
+      cfg.llmFallbackModel
+  );
 }
 
 export function isSmtpReady(cfg = getConfig()): boolean {

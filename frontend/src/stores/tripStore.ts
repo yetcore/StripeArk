@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import type {
   HealthData,
   MealType,
+  ModelSource,
+  ModelSourceMeta,
   POIItem,
   SelectedTrainTicket,
   StopItem,
@@ -26,6 +28,7 @@ import {
 } from '@/services/auth';
 import { recalculatePlanBudget } from '@/utils/budget';
 import { estimateDistanceMeters, isValidGcj02 } from '@/utils/geo';
+import { resolveModelSourceMeta } from '@/utils/modelSource';
 import {
   optimizeDayStopsOrder,
   pickBestDayForUnassignedStop,
@@ -314,6 +317,11 @@ export interface TripStoreState {
   isRefreshingWeather: boolean;
   toastNotice: string | null;
 
+  /** 当前/最近一次模型生成实际来源（旧后端缺省字段时按本地模型显示） */
+  modelSource: ModelSource;
+  /** 触发云端兜底的原因（仅 modelSource === 'cloud' 时有值） */
+  fallbackReason: string | null;
+
   undoStack: TripPlan[];
   /** 工作台顶部三大视图 Tab：行程详情 / 周边灵感 / 费用与预约 */
   workspaceTab: 'itinerary' | 'inspiration' | 'budget';
@@ -336,6 +344,10 @@ export interface TripStoreState {
   setMobileSheetSnap: (snap: 'half' | 'expanded' | 'map') => void;
   setMobileChatOpen: (open: boolean) => void;
   setToastNotice: (msg: string | null) => void;
+  /** 接收 SSE done / 独立 model_source 事件中的模型来源字段并归一化 */
+  setModelSourceMeta: (meta?: ModelSourceMeta | null) => void;
+  /** 新一轮生成开始时重置为本地模型，避免残留上一轮兜底提示 */
+  resetModelSource: () => void;
   setFormModalOpen: (open: boolean) => void;
   reusePlanAsForm: (planId: string) => void;
   setSavedDrawerOpen: (open: boolean) => void;
@@ -443,6 +455,9 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   isRefreshingWeather: false,
   toastNotice: null,
 
+  modelSource: 'local',
+  fallbackReason: null,
+
   undoStack: [],
   workspaceTab: 'itinerary',
   itinerarySubView: 'days',
@@ -468,6 +483,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     }),
   setMobileChatOpen: (open) => set({ isMobileChatOpen: open }),
   setToastNotice: (msg) => set({ toastNotice: msg }),
+  setModelSourceMeta: (meta) => set(resolveModelSourceMeta(meta)),
+  resetModelSource: () => set({ modelSource: 'local', fallbackReason: null }),
   setFormModalOpen: (open) =>
     set({ isFormModalOpen: open, planError: null, planErrorCode: null }),
 
@@ -610,6 +627,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       generatingStageLabel: '',
       planError: null,
       planErrorCode: null,
+      modelSource: 'local',
+      fallbackReason: null,
       recalculatingDays: {},
       routeErrors: {},
       undoStack: [],
@@ -810,6 +829,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       generatingStageLabel: stages[0],
       planError: null,
       planErrorCode: null,
+      modelSource: 'local',
+      fallbackReason: null,
     });
 
     const stageTimer = window.setInterval(() => {
@@ -825,7 +846,14 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           receivedLiveSseStage = true;
           set({ generatingStageLabel: stage });
         },
+        onModelSource: (meta) => {
+          set(resolveModelSourceMeta(meta));
+        },
       });
+      // 非 SSE JSON 降级响应也会走到这里：补齐 done 负载中的可选模型来源字段
+      if (plan.model_source !== undefined || plan.fallback_reason !== undefined) {
+        set(resolveModelSourceMeta(plan));
+      }
       abortAllInFlightDayRoutes();
       const normalized: TripPlan = {
         ...plan,

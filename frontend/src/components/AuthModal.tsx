@@ -15,8 +15,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose, onSuccess }
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  // 注册验证码流程：codeStep 为 'code' 时展示验证码输入框
-  const [codeStep, setCodeStep] = useState<'idle' | 'code'>('idle');
   const [code, setCode] = useState('');
   const [sendingCode, setSendingCode] = useState(false);
   const [codeExpiresIn, setCodeExpiresIn] = useState<number | null>(null);
@@ -26,12 +24,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose, onSuccess }
     if (open) {
       setError('');
       setShowPassword(false);
-      setCodeStep('idle');
       setCode('');
       setCodeExpiresIn(null);
       setResendAfter(null);
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open || mode !== 'register') return;
+    const timer = window.setInterval(() => {
+      setCodeExpiresIn((current) => (current === null ? null : Math.max(0, current - 1)));
+      setResendAfter((current) => (current === null || current <= 1 ? null : current - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [open, mode]);
 
   if (!open) return null;
 
@@ -51,7 +57,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose, onSuccess }
           : await register(cleanEmail, password, code.trim());
       setPassword('');
       setCode('');
-      setCodeStep('idle');
       onSuccess(data.user.email);
     } catch (err) {
       setError(err instanceof Error ? err.message : '操作失败，请重试');
@@ -71,9 +76,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose, onSuccess }
     setSendingCode(true);
     try {
       const data = await sendCode(cleanEmail);
-      setCodeStep('code');
       setCodeExpiresIn(data.expires_in);
-      setResendAfter(data.resend_after);
+      setResendAfter(data.resend_after > 0 ? data.resend_after : null);
     } catch (err) {
       setError(err instanceof Error ? err.message : '验证码发送失败，请重试');
     } finally {
@@ -112,8 +116,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose, onSuccess }
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
           <div>
-            <label className="block text-xs font-semibold text-slate-600 mb-1">邮箱</label>
+            <label htmlFor="auth-email" className="block text-xs font-semibold text-slate-600 mb-1">QQ 邮箱</label>
             <input
+              id="auth-email"
               type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -123,75 +128,72 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose, onSuccess }
             />
           </div>
 
-          {mode === 'register' && codeStep === 'idle' && (
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">密码</label>
-              <div className="relative">
-                <input
-                  type={showPassword ? 'text' : 'password'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="至少 6 位"
-                  className="w-full pl-3 pr-10 py-2.5 sm:py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  autoComplete="new-password"
-                />
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={() => setShowPassword((v) => !v)}
-                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
-                >
-                  {showPassword ? (
-                    <EyeOff className="w-4 h-4" />
-                  ) : (
-                    <Eye className="w-4 h-4" />
-                  )}
-                </button>
-              </div>
+          <div>
+            <label htmlFor="auth-password" className="block text-xs font-semibold text-slate-600 mb-1">密码</label>
+            <div className="relative">
+              <input
+                id="auth-password"
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="至少 6 位"
+                className="w-full pl-3 pr-10 py-2.5 sm:py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+              />
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
+              >
+                {showPassword ? (
+                  <EyeOff className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )}
+              </button>
             </div>
-          )}
+          </div>
 
-          {mode === 'register' && codeStep === 'code' && (
+          {mode === 'register' && (
             <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">验证码（6 位数字）</label>
+              <label htmlFor="auth-code" className="block text-xs font-semibold text-slate-600 mb-1">验证码（6 位数字）</label>
               <div className="relative">
                 <input
+                  id="auth-code"
                   type="tel"
                   value={code}
                   onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                   maxLength={6}
                   placeholder="000000"
-                  className="w-full pl-3 pr-10 py-2.5 sm:py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full pl-3 pr-28 py-2.5 sm:py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                   autoComplete="one-time-code"
                 />
                 <button
                   type="button"
-                  disabled={sendingCode}
+                  disabled={sendingCode || resendAfter !== null || !email.trim()}
                   onClick={handleSendCode}
-                  aria-label="重新发送验证码"
-                  className={`absolute right-2.5 top-1/2 -translate-y-1/2 px-2 py-1 text-xs rounded border ${sendingCode ? 'opacity-50 cursor-not-allowed' : 'text-blue-600 hover:text-blue-700 hover:bg-blue-50'}`}
+                  aria-label={codeExpiresIn !== null ? '重新发送验证码' : '获取验证码'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 px-2 py-1 text-xs rounded border border-slate-300 text-blue-600 hover:text-blue-700 hover:bg-blue-50 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  {sendingCode ? '发送中...' : resendAfter !== null ? `剩余 ${resendAfter}s` : '获取验证码'}
+                  {sendingCode
+                    ? '发送中...'
+                    : resendAfter !== null
+                      ? `剩余 ${resendAfter}s`
+                      : codeExpiresIn !== null
+                        ? '重新发送'
+                        : '获取验证码'}
                 </button>
               </div>
               {codeExpiresIn !== null && (
                 <p className="mt-1 text-[11px] text-slate-500">
-                  验证码 {codeExpiresIn} 秒内有效，如未收到请检查垃圾邮件箱。
+                  {codeExpiresIn > 0
+                    ? `验证码 ${codeExpiresIn} 秒内有效，如未收到请检查垃圾邮件箱。`
+                    : '验证码已过期，请重新获取。'}
                 </p>
               )}
             </div>
-          )}
-
-          {mode === 'register' && codeStep === 'idle' && (
-            <button
-              type="button"
-              onClick={handleSendCode}
-              disabled={sendingCode || !email.trim()}
-              className={`w-full py-2.5 rounded-xl border ${sendingCode ? 'opacity-50 cursor-not-allowed' : 'border-blue-600 bg-blue-50 text-blue-600 hover:bg-blue-100 text-sm font-semibold transition disabled:opacity-50'}`}
-            >
-              {sendingCode ? '发送中...' : '获取验证码 →'}
-            </button>
           )}
 
           {error && (
@@ -202,7 +204,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose, onSuccess }
 
           <button
             type="submit"
-            disabled={submitting || (!code && mode === 'register' && codeStep === 'code')}
+            disabled={submitting || (mode === 'register' && code.trim().length !== 6)}
             className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold disabled:opacity-50 transition"
           >
             {submitting ? '处理中...' : mode === 'login' ? '登录' : '注册并登录'}
@@ -216,8 +218,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose, onSuccess }
             onClick={() => {
               setMode(mode === 'login' ? 'register' : 'login');
               setError('');
-              setCodeStep('idle');
               setCode('');
+              setCodeExpiresIn(null);
+              setResendAfter(null);
             }}
             className="ml-1 text-blue-600 font-semibold hover:underline"
           >

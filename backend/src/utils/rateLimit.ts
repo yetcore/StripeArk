@@ -56,6 +56,14 @@ export class FixedWindowLimiter {
     else this.buckets.delete(key);
   }
 
+  /** 归还一次已消耗的额度（生成失败时调用）；窗口已过期则不处理，避免出现负计数或延长窗口 */
+  refund(key: string, cost = 1): void {
+    const bucket = this.buckets.get(key);
+    if (!bucket) return;
+    if (bucket.resetAt <= this.now()) return;
+    bucket.count = Math.max(0, bucket.count - Math.max(0, Math.floor(cost)));
+  }
+
   get size(): number {
     return this.buckets.size;
   }
@@ -156,17 +164,31 @@ export function resolveIdentity(req: IncomingMessage): {
   return { key: `ip:${getClientIp(req)}`, authenticated: false };
 }
 
+export interface PlanQuotaGrant {
+  /** 生成失败（抛错、取消或未产出有效行程）时归还本次占用的额度 */
+  refund: () => void;
+}
+
 /**
  * 校验路线规划额度：
  * - 未登录游客：仅允许免费试用 `guestMaxAllowed` 次（默认 1 次），超出立即返回 401 AUTH_REQUIRED 引导注册登录；
  * - 已登录用户：按独立 userId 享受每 24 小时 `userLimiter.limit` 次（默认 20 次）配额，多账号互不干扰。
+ *
+ * 返回的 refund 供调用方在生成失败时归还额度，保证「失败不扣次数」。
  */
 export function enforcePlanQuotaOrAuth(
   identity: { key: string; authenticated: boolean },
   guestLimiter: FixedWindowLimiter = guestPlanQuota,
   userLimiter: FixedWindowLimiter = planDailyQuota,
   guestMaxAllowed: number = getConfig().guestPlanLimit
-): void {
+): PlanQuotaGrant {
+  let refunded = false;
+  const once = (limiter: FixedWindowLimiter, key: string) => () => {
+    if (refunded) return;
+    refunded = true;
+    limiter.refund(key);
+  };
+
   if (!identity.authenticated) {
     if (guestMaxAllowed <= 0) {
       throw new BackendError(
@@ -175,7 +197,8 @@ export function enforcePlanQuotaOrAuth(
         401
       );
     }
-    const res = guestLimiter.consume(`guest_plan:${identity.key}`);
+    const key = `guest_plan:${identity.key}`;
+    const res = guestLimiter.consume(key);
     if (!res.allowed) {
       throw new BackendError(
         'AUTH_REQUIRED',
@@ -183,14 +206,16 @@ export function enforcePlanQuotaOrAuth(
         401
       );
     }
-    return;
+    return { refund: once(guestLimiter, key) };
   }
 
+  const key = `plan:${identity.key}`;
   enforceLimit(
     userLimiter,
-    `plan:${identity.key}`,
+    key,
     `AI 规划次数已达当前上限（每 24 小时 ${userLimiter.limit} 次）`
   );
+  return { refund: once(userLimiter, key) };
 }
 
 const cfg = getConfig();

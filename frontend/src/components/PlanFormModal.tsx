@@ -14,6 +14,7 @@ import type { TransportMode, TripPace, TripPlanRequest } from '@/types/protocol'
 import { useTripStore } from '@/stores/tripStore';
 import { useAuthStore } from '@/stores/authStore';
 import { UsagePolicyModal } from './UsagePolicyModal';
+import { ModelFallbackNotice, ModelSourceBadge } from './ModelSourceBadge';
 import { loadPrefsMemory, savePrefsMemory } from '@/utils/prefsMemory';
 import {
   ACCOMMODATION_OPTIONS,
@@ -61,6 +62,8 @@ export const PlanFormModal: React.FC = () => {
   const stageLabel = useTripStore((s) => s.generatingStageLabel);
   const planError = useTripStore((s) => s.planError);
   const planErrorCode = useTripStore((s) => s.planErrorCode);
+  const modelSource = useTripStore((s) => s.modelSource);
+  const fallbackReason = useTripStore((s) => s.fallbackReason);
   const usagePolicy = useTripStore((s) => s.healthStatus?.usage_policy);
 
   const setFormModalOpen = useTripStore((s) => s.setFormModalOpen);
@@ -601,21 +604,34 @@ export const PlanFormModal: React.FC = () => {
 
           {/* 生成中状态条与主动取消 */}
           {isGenerating ? (
-            <div className="rounded-xl bg-blue-50 border border-blue-200 p-3.5 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Loader2 className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
-                <span className="text-xs font-medium text-blue-800 truncate">
-                  {stageLabel || '正在规划行程与真实道路折线...'}
-                </span>
+            <div className="rounded-xl bg-blue-50 border border-blue-200 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+                  <Loader2 className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
+                  <span className="text-xs font-medium text-blue-800 min-w-0 break-words">
+                    {stageLabel || '正在规划行程与真实道路折线...'}
+                  </span>
+                  <ModelSourceBadge
+                    modelSource={modelSource}
+                    fallbackReason={fallbackReason}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={cancelPlanGeneration}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-blue-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
+                >
+                  <StopCircle className="w-3.5 h-3.5 text-red-500" />
+                  停止
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={cancelPlanGeneration}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-blue-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
-              >
-                <StopCircle className="w-3.5 h-3.5 text-red-500" />
-                停止
-              </button>
+              {modelSource === 'cloud' && (
+                <ModelFallbackNotice
+                  fallbackReason={fallbackReason}
+                  showReason
+                  className="justify-start text-left"
+                />
+              )}
             </div>
           ) : (
             <div className="flex items-center justify-end gap-2 pt-1">
